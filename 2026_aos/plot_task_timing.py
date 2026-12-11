@@ -66,7 +66,12 @@ __all__ = [
     "plot_task_timing_progression",
     "plot_deployment_histograms",
     "plot_task_timing_summary",
+    "plot_deployment_means",
+    "load_sidecar_values",
+    "plot_zernike_delivery_progression",
 ]
+
+ZERNIKE_DELIVERY_KEY = "Zernike delivery time (shutter)"
 
 
 _DAYOBS_RE = re.compile(r"dayObs_(\d{8})\.json$")
@@ -718,6 +723,432 @@ def plot_task_timing_summary(
     )
     fig.tight_layout()
     return fig, (ax_top, ax_hist)
+
+
+# Fixed color/marker order for multiple series in `plot_deployment_means`.
+_SERIES_STYLES = (
+    dict(color="#2F6B8A", marker="o"),
+    dict(color="#C8613A", marker="s"),
+    dict(color="#4E9B7A", marker="^"),
+    dict(color="#7A5195", marker="D"),
+)
+
+
+def _era_stats(
+    eras: list[dict[str, Any]], stat: str, error: str,
+    percentile: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
+    """Central value, lower/upper error and sample count for each era."""
+    centers, lo_err, hi_err, counts = [], [], [], []
+    for era in eras:
+        samples = era["samples"][np.isfinite(era["samples"])]
+        counts.append(int(samples.size))
+        if samples.size == 0:
+            centers.append(np.nan)
+            lo_err.append(np.nan)
+            hi_err.append(np.nan)
+            continue
+        center = float(np.median(samples) if stat == "median"
+                       else np.mean(samples))
+        centers.append(center)
+        if error == "percentile":
+            p_lo, p_hi = np.percentile(samples, percentile)
+            # A mean can fall outside the percentile range; clamp so the bar
+            # still spans from the center toward each percentile.
+            lo_err.append(max(center - p_lo, 0.0))
+            hi_err.append(max(p_hi - center, 0.0))
+        else:
+            spread = float(np.std(samples, ddof=1)) if samples.size > 1 else 0.0
+            if error == "sem":
+                spread /= np.sqrt(samples.size)
+            lo_err.append(spread)
+            hi_err.append(spread)
+    return np.asarray(centers), np.asarray(lo_err), np.asarray(hi_err), counts
+
+
+def plot_deployment_means(
+    metadata_dir: str | Path | None = None,
+    deployments: dict[int | str, str] | None = None,
+    task: str = "calcZernikesTask",
+    metric: str = "samples",
+    stat: str = "median",
+    error: str = "percentile",
+    percentile: tuple[float, float] = (5.0, 95.0),
+    include_pre: bool = False,
+    day_obs_min: int | None = None,
+    day_obs_max: int | None = None,
+    show_counts: bool = True,
+    label_rotation: float = 35.0,
+    figsize: tuple[float, float] = (5, 4),
+    color: str = "#2F6B8A",
+    ax: Any = None,
+    per_day: dict[int, dict[str, Any]] | None = None,
+    series: dict[str, dict[int, dict[str, Any]]] | None = None,
+    series_offset: float = 0.22,
+    ylabel: str | None = None,
+    legend_loc: str = "upper right",
+    cache: bool = True,
+    refresh: bool = False,
+) -> tuple[Any, Any]:
+    """Compact summary: typical runtime per deployment with error bars.
+
+    Each deployment date defines an era running until the next deployment
+    (as in `plot_deployment_histograms`), and all runtime samples in that era
+    are reduced to a central value (median by default) and an error bar (the
+    5th-95th percentile range by default). Deployments are categories on the
+    x axis, in date order, with diagonal labels.
+
+    Several quantities in the same units (seconds) can share the plot via
+    ``series``, e.g. a task runtime and the Zernike delivery time; each is
+    drawn side by side within its deployment, with its own color and marker
+    and a legend.
+
+    Parameters
+    ----------
+    metadata_dir : `str` or `pathlib.Path`, optional
+        Directory of ``dayObs_YYYYMMDD.json`` files. Not needed if
+        ``per_day`` or ``series`` is given.
+    deployments : `dict`
+        Maps a deployment ``dayObs`` to its label.
+    task, metric : `str`, optional
+        Passed to `load_task_timings` when loading a single series.
+    stat : {"median", "mean"}, optional
+        Central value plotted for each deployment.
+    error : {"percentile", "std", "sem"}, optional
+        Error bar: the ``percentile`` range of the samples (asymmetric,
+        drawn from the lower to the upper percentile), the standard
+        deviation of the samples, or the standard error of the mean. The
+        last two are symmetric about ``stat``.
+    percentile : `tuple` of `float`, optional
+        Lower and upper percentiles for ``error="percentile"``. Default
+        ``(5, 95)``.
+    include_pre : `bool`, optional
+        Add an era for the data before the first deployment.
+    day_obs_min, day_obs_max : `int`, optional
+        Inclusive ``YYYYMMDD`` bounds passed to `load_task_timings`. They
+        are also applied to ``per_day`` / ``series`` data.
+    show_counts : `bool`, optional
+        Write the number of samples above each deployment's tallest error
+        bar. With ``metric`` ``"mean"``/``"min"``/``"max"`` there is one
+        sample per sequence number, so this is the number of visits. With
+        several series the count is shown once if all series agree, else
+        one per series (``a / b``) in legend order.
+    label_rotation : `float`, optional
+        Angle of the x tick labels in degrees.
+    figsize : `tuple` of `float`, optional
+        Figure size when a new figure is made.
+    color : `str`, optional
+        Marker and error bar color for a single series.
+    ax : `matplotlib.axes.Axes`, optional
+        Axes to draw on. A new figure is created if `None`.
+    per_day : `dict`, optional
+        Preloaded output of `load_task_timings` or `load_sidecar_values`;
+        skips loading.
+    series : `dict`, optional
+        Maps a legend label to a ``per_day`` dict, to plot several
+        quantities together. Overrides ``per_day``/``task``.
+    series_offset : `float`, optional
+        Horizontal spacing between series within a deployment, in units
+        of the deployment spacing.
+    ylabel : `str`, optional
+        y axis label. Defaults to ``"Runtime [s]"`` for one series and
+        ``"Time [s]"`` for several.
+    legend_loc : `str`, optional
+        Legend location when there are several series.
+    cache, refresh : `bool`, optional
+        Passed to `load_task_timings`.
+
+    Returns
+    -------
+    fig : `matplotlib.figure.Figure`
+    ax : `matplotlib.axes.Axes`
+    """
+    import matplotlib.pyplot as plt
+
+    if not deployments:
+        raise ValueError("Provide at least one deployment.")
+    if stat not in ("median", "mean"):
+        raise ValueError(f"Unknown stat={stat!r}.")
+    if error not in ("std", "sem", "percentile"):
+        raise ValueError(f"Unknown error={error!r}.")
+    if series is None:
+        if per_day is None:
+            if metadata_dir is None:
+                raise ValueError("Provide metadata_dir, per_day or series.")
+            per_day = load_task_timings(
+                metadata_dir,
+                task=task,
+                metric=metric,
+                day_obs_min=day_obs_min,
+                day_obs_max=day_obs_max,
+                cache=cache,
+                refresh=refresh,
+            )
+        series = {task: per_day}
+        styles = [dict(color=color, marker="o")]
+        multi = False
+    else:
+        if len(series) > len(_SERIES_STYLES):
+            raise ValueError(f"At most {len(_SERIES_STYLES)} series.")
+        styles = list(_SERIES_STYLES[:len(series)])
+        multi = len(series) > 1
+
+    def _in_range(pdict: dict[int, dict[str, Any]]) -> dict[int, dict[str, Any]]:
+        return {
+            d: v for d, v in pdict.items()
+            if (day_obs_min is None or d >= day_obs_min)
+            and (day_obs_max is None or d <= day_obs_max)
+        }
+
+    results = []
+    labels: list[str] = []
+    for name, pdict in series.items():
+        eras = _bucket_samples_by_deployment(_in_range(pdict), deployments,
+                                             include_pre=include_pre)
+        labels = [era["label"] for era in eras]
+        results.append((name, *_era_stats(eras, stat, error, percentile)))
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
+    else:
+        fig = ax.figure
+
+    n_eras = len(labels)
+    x = np.arange(n_eras)
+    offsets = (np.arange(len(results)) - (len(results) - 1) / 2) * series_offset
+    for (name, centers, lo, hi, _), style, dx in zip(results, styles, offsets):
+        ax.errorbar(x + dx, centers, yerr=[lo, hi], fmt=style["marker"], ms=5,
+                    color=style["color"], ecolor=style["color"],
+                    elinewidth=1.2, capsize=3, capthick=1.2, zorder=3,
+                    label=name)
+
+    tops = np.vstack([c + h for _, c, _, h, _ in results])
+    if show_counts:
+        all_counts = np.array([cnt for *_, cnt in results])
+        for i in range(n_eras):
+            if not np.isfinite(tops[:, i]).any():
+                continue
+            col = all_counts[:, i]
+            text = str(col[0]) if np.all(col == col[0]) else " / ".join(map(str, col))
+            ax.annotate(f"n$_{{\\mathrm{{visits}}}}$={text}",
+                        (x[i], np.nanmax(tops[:, i])), xytext=(0, 3),
+                        textcoords="offset points", ha="center", va="bottom",
+                        fontsize="x-small", color="0.3")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=label_rotation, ha="right",
+                       rotation_mode="anchor")
+    # Wider side margins with counts so the end labels stay inside.
+    pad = 0.7 if show_counts else 0.5
+    ax.set_xlim(-pad, n_eras - 1 + pad)
+    if np.isfinite(tops).any():
+        # Leave headroom for the count labels above the tallest error bar.
+        headroom = 1.15 if show_counts else 1.05
+        if multi:
+            headroom += 0.1  # room for the legend
+        ax.set_ylim(0, np.nanmax(tops) * headroom)
+    else:
+        ax.set_ylim(bottom=0)
+    if ylabel is None:
+        ylabel = "Time [s]" if multi else "Runtime [s]"
+    ax.set_ylabel(ylabel)
+    if multi:
+        ax.legend(loc=legend_loc, fontsize="x-small", frameon=False)
+    ax.tick_params(direction="in", top=False, right=True)
+    ax.tick_params(axis="x", length=0)
+    ax.grid(axis="y", color="0.9", lw=0.6, zorder=0)
+    ax.set_axisbelow(True)
+    return fig, ax
+
+
+def _task_has_metrics(entry: dict[str, Any], task: str) -> bool:
+    """Whether a sidecar entry has populated runtime metrics for ``task``."""
+    for stat in ("mean", "min", "max"):
+        try:
+            if np.isfinite(float(entry.get(f"{task} {stat} runtime"))):
+                return True
+        except (TypeError, ValueError):
+            pass
+    timings = entry.get(f"{task} timings")
+    if isinstance(timings, dict):
+        return any(
+            _parse_timing(v) is not None
+            for k, v in timings.items() if k != "DISPLAY_VALUE"
+        )
+    return False
+
+
+_VALUE_CACHE: dict[tuple, tuple[tuple, dict]] = {}
+
+
+def load_sidecar_values(
+    metadata_dir: str | Path,
+    key: str = ZERNIKE_DELIVERY_KEY,
+    require_task: str | None = "calcZernikesTask",
+    image_types: tuple[str, ...] | None = None,
+    day_obs_min: int | None = None,
+    day_obs_max: int | None = None,
+    cache: bool = True,
+    refresh: bool = False,
+) -> dict[int, dict[str, Any]]:
+    """Load a per-visit numeric sidecar field, night by night.
+
+    Parameters
+    ----------
+    metadata_dir : `str` or `pathlib.Path`
+        Directory holding ``dayObs_YYYYMMDD.json`` files.
+    key : `str`, optional
+        Per-visit field to read. Defaults to
+        ``"Zernike delivery time (shutter)"``, the time in seconds from
+        shutter close until the Zernikes are delivered.
+    require_task : `str`, optional
+        Only keep visits that also have populated runtime metrics for this
+        task (``"<task> mean/min/max runtime"`` or ``"<task> timings"``).
+        Defaults to ``"calcZernikesTask"``; `None` keeps every visit.
+    image_types : `tuple` of `str`, optional
+        Only keep visits whose ``"Image type"`` is one of these (e.g.
+        ``("science", "acq")``). `None` keeps all.
+    day_obs_min, day_obs_max : `int`, optional
+        Inclusive ``YYYYMMDD`` bounds; days outside are skipped.
+    cache, refresh : `bool`, optional
+        Use / bypass the in-memory cache, as in `load_task_timings`.
+
+    Returns
+    -------
+    per_day : `dict`
+        Same format as `load_task_timings`: maps ``dayObs`` to a dict with
+        ``"samples"`` (one value per kept visit), ``"n_fail"`` (always 0)
+        and ``"n_quanta"``. Can be passed as ``per_day`` to the plotting
+        functions in this module.
+    """
+    metadata_dir = Path(metadata_dir)
+    paths = sorted(glob.glob(str(metadata_dir / "dayObs_*.json")))
+    signature = (
+        len(paths),
+        max((os.path.getmtime(p) for p in paths), default=0.0),
+    )
+    types = None if image_types is None else tuple(sorted(image_types))
+    cache_key = (str(metadata_dir.resolve()), key, require_task, types,
+                 day_obs_min, day_obs_max)
+    if cache and not refresh and cache_key in _VALUE_CACHE:
+        cached_sig, cached = _VALUE_CACHE[cache_key]
+        if cached_sig == signature:
+            return cached
+
+    per_day: dict[int, dict[str, Any]] = {}
+    for path in paths:
+        match = _DAYOBS_RE.search(path)
+        if match is None:
+            continue
+        day_obs = int(match.group(1))
+        if day_obs_min is not None and day_obs < day_obs_min:
+            continue
+        if day_obs_max is not None and day_obs > day_obs_max:
+            continue
+        with open(path) as f:
+            day_data = json.load(f)
+
+        values: list[float] = []
+        for entry in day_data.values():
+            if not isinstance(entry, dict):
+                continue
+            if types is not None and entry.get("Image type") not in types:
+                continue
+            try:
+                value = float(entry.get(key))
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(value):
+                continue
+            if require_task is not None and not _task_has_metrics(entry, require_task):
+                continue
+            values.append(value)
+        if values:
+            per_day[day_obs] = {
+                "samples": np.asarray(values, dtype=float),
+                "n_fail": 0,
+                "n_quanta": len(values),
+            }
+
+    if cache:
+        _VALUE_CACHE[cache_key] = (signature, per_day)
+    return per_day
+
+
+def plot_zernike_delivery_progression(
+    metadata_dir: str | Path | None = None,
+    deployments: dict[int | str, str] | None = None,
+    require_task: str | None = "calcZernikesTask",
+    image_types: tuple[str, ...] | None = None,
+    key: str = ZERNIKE_DELIVERY_KEY,
+    day_obs_min: int | None = None,
+    day_obs_max: int | None = None,
+    ylim: tuple[float, float] | None = None,
+    per_day: dict[int, dict[str, Any]] | None = None,
+    **kwargs: Any,
+) -> tuple[Any, Any]:
+    """Night-to-night progression of the Zernike delivery time.
+
+    Loads ``key`` with `load_sidecar_values` (keeping only visits where
+    ``require_task`` has metrics) and draws it with
+    `plot_task_timing_progression`: nightly median, a 16-84 percentile band
+    and the deployment markers.
+
+    Parameters
+    ----------
+    metadata_dir : `str` or `pathlib.Path`, optional
+        Directory of ``dayObs_YYYYMMDD.json`` files. Not needed if
+        ``per_day`` is given.
+    deployments : `dict`, optional
+        Maps a deployment ``dayObs`` to its label.
+    require_task : `str`, optional
+        Task that must have metrics for a visit to be kept. `None` keeps
+        every visit.
+    image_types : `tuple` of `str`, optional
+        Restrict to these ``"Image type"`` values.
+    key : `str`, optional
+        Sidecar field to plot.
+    day_obs_min, day_obs_max : `int`, optional
+        Inclusive ``YYYYMMDD`` bounds.
+    ylim : `tuple` of `float`, optional
+        y range in seconds. Defaults to 0 up to 1.2 times the 99th percentile
+        of the nightly upper band values, so a few nights with extreme
+        outliers do not flatten the rest; pass ``ylim`` to override.
+    per_day : `dict`, optional
+        Preloaded output of `load_sidecar_values`; skips loading.
+    **kwargs
+        Passed to `plot_task_timing_progression` (e.g. ``stat``, ``band``,
+        ``show_points``, ``figsize``, ``ax``, ``max_gap_days``).
+
+    Returns
+    -------
+    fig : `matplotlib.figure.Figure`
+    ax : `matplotlib.axes.Axes`
+    """
+    if per_day is None:
+        if metadata_dir is None:
+            raise ValueError("Provide either metadata_dir or per_day.")
+        per_day = load_sidecar_values(
+            metadata_dir, key=key, require_task=require_task,
+            image_types=image_types, day_obs_min=day_obs_min,
+            day_obs_max=day_obs_max,
+        )
+    if not per_day:
+        raise ValueError(f"No {key!r} values found.")
+    fig, ax = plot_task_timing_progression(
+        task=require_task or key, deployments=deployments, per_day=per_day,
+        **kwargs,
+    )
+    if ylim is None:
+        upper = kwargs.get("band", (16.0, 84.0))
+        q = upper[1] if upper is not None else 50.0
+        nightly = [np.percentile(v["samples"], q) for v in per_day.values()]
+        ylim = (0.0, 1.2 * float(np.percentile(nightly, 99)))
+    ax.set_ylim(ylim)
+    ax.set_ylabel("Zernike delivery time [s]")
+    note = f" (visits with {require_task})" if require_task else ""
+    ax.set_title(f"Shutter close to Zernike delivery{note}")
+    return fig, ax
 
 
 def _main() -> None:
